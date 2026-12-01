@@ -1437,7 +1437,7 @@ def open_spreadsheet(config: CustomerSyncConfig):
         config.google_credentials,
         scopes=SCOPES,
     )
-    return guard_client(gspread.authorize(credentials)).open_by_key(config.sheet_key)
+    return guard_client(gspread.authorize(credentials), background=True).open_by_key(config.sheet_key)
 
 
 def _read_state(spreadsheet) -> dict[str, str]:

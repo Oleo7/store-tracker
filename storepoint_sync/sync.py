@@ -12,6 +12,7 @@ from typing import Any, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import gspread
+from crm_write_coordination import rate_limit_client
 from dotenv import load_dotenv
 from google.oauth2.service_account import Credentials
 
@@ -111,7 +112,7 @@ class StorepointResult:
 
 def open_client(config: StorepointConfig):
     credentials = Credentials.from_service_account_info(config.google_credentials, scopes=SCOPES)
-    return gspread.authorize(credentials)
+    return rate_limit_client(gspread.authorize(credentials), background=True)
 
 
 def sync_storepoint_customers(
