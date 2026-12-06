@@ -49,3 +49,16 @@ Production latency improvement is not yet measured. Proposed staging
 acceptance: median <=3 s and P95 <=5 s with realistic cold/warm I/O and
 four simultaneous distinct seller sessions, no lost/duplicated contacts,
 no changed scoring or follow-up data. These are targets, not claims.
+
+## Isolated load validation
+The branch includes a PR-only GitHub Actions A/B comparison using the same
+runner per scenario, exact base and head checkouts, 2 rounds of 1 or 4
+independent seller sessions, 2,111 synthetic customers, 3,640 order rows,
+2,476 contact rows and 1,656 planned activities. The adapter models fixed
+300 ms full reads, 200 ms header reads, 150 ms metadata and 250 ms writes;
+CPU-only contention is a separate scenario. Optional email and state sheets
+are empty; no real Sheets or Redis traffic is permitted. Cold/warm cases,
+planned completion + follow-up and identical-payload replay are checked.
+Single-seller historical coaching field digests must match across revisions.
+Small sample P95 is descriptive only, and real network/Redis/browser/Render
+latency is not measured. Keep this separate from production SLO validation.
