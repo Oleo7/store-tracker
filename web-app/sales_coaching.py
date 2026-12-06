@@ -3141,15 +3141,39 @@ def strip_internal_analysis(summary):
     return {key: value for key, value in summary.items() if key != "_analysis"}
 
 
+def coaching_owner_keys(owner):
+    """Use exactly the same identity normalization for scoring and percentiles."""
+    return {
+        normalize_key((owner or {}).get("user_name")),
+        normalize_key((owner or {}).get("name")),
+    } - {""}
+
+
+def coaching_portfolio_customer_ids(customers, owner):
+    """Restrict final scoring, never the global benchmark or identity universe.
+
+    Legacy customers without a stable ID require the original full calculation.
+    All matching rows are included here; scoring and snapshot construction
+    remain responsible for cancellation, eligibility and numeric-score rules.
+    """
+    owner_keys = coaching_owner_keys(owner)
+    ids = set()
+    for customer in customers:
+        if normalize_key(customer.get("sales_person")) not in owner_keys:
+            continue
+        customer_id = str(customer.get("customer_id") or "").strip()
+        if not customer_id:
+            return None
+        ids.add(customer_id)
+    return ids
+
+
 def build_pre_contact_snapshot(
     *, customer, owner, priorities, planned_row=None, score_version="",
     contact_at=None, snapshot_created_at=None,
 ):
     """Build an exact snapshot from the authoritative pre-append priority universe."""
-    owner_keys = {
-        normalize_key((owner or {}).get("user_name")),
-        normalize_key((owner or {}).get("name")),
-    } - {""}
+    owner_keys = coaching_owner_keys(owner)
     owner_portfolio = [
         row for row in priorities or ()
         if normalize_key(row.get("sales_person")) in owner_keys
