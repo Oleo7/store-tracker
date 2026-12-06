@@ -7669,6 +7669,11 @@
   document.getElementById("form-cancel-btn").addEventListener("click", () => showView(formReturnView));
 
   // ── Save contact ──
+  function confirmedContactSave(response, result) {
+    return response.ok && response.status !== 207 && result?.status !== "partial"
+      && result?.ok === true && result?.contact_saved === true;
+  }
+
   document.getElementById("form-save-btn").addEventListener("click", async () => {
     const btn = document.getElementById("form-save-btn");
     const channel = document.getElementById("f-channel").value;
@@ -7751,6 +7756,7 @@
     setVisitCompetitorButtonsDisabled(true);
     showContactSaveError("");
 
+    let saveConfirmed = false;
     try {
       const res = await fetch(`${API}/customers/${encodeURIComponent(currentCustomer.customer)}/contacts`, {
         method: "POST",
@@ -7759,7 +7765,8 @@
       });
       const result = await res.json().catch(() => ({}));
       const partial = res.status === 207 || result?.status === "partial";
-      if (res.ok && !partial) {
+      if (confirmedContactSave(res, result)) {
+        saveConfirmed = true;
         showToast(result.duplicate ? "Kontakten var redan sparad" : "Kontakt sparad!");
         contactClientRequestId = "";
         contactRetryPayload = null;
@@ -7767,15 +7774,22 @@
         setContactFormRetryMode(false);
         contactLogLoaded = false;
         planningData = null;
+        // The server has confirmed the contact and required calendar writes.
+        // Refresh errors must never turn a confirmed save into a retry.
+        // Existing view loaders own their request-generation checks.
         if (formReturnView === "planning") {
           showView("planning");
-          await refreshWorkflowViews({ planning: true });
+          void refreshWorkflowViews({ planning: true }).catch(() => {
+            showToast("Kontakten sparad. Planeringen kunde inte uppdateras.");
+          });
         } else {
           showView("detail");
-          refreshStats(currentCustomer);
-          await refreshWorkflowViews();
+          void refreshStats(currentCustomer);
+          void refreshWorkflowViews().catch(() => {
+            showToast("Kontakten sparad. Kundinsikterna kunde inte uppdateras.");
+          });
         }
-        if (followupInsights) loadFollowupInsights(document.getElementById("insights-responsible").value);
+        if (followupInsights) void loadFollowupInsights(document.getElementById("insights-responsible").value);
       } else if (res.status === 409 && result?.error === "ambiguous_planned_activity") {
         openAmbiguousContactActivityDialog(payload, result.candidates);
       } else if (partial) {
@@ -7786,15 +7800,23 @@
         showContactSaveError(message);
         showToast("Kontakten sparades delvis – slutför uppföljningen");
       } else {
-        if (res.status >= 500) {
+        // A 2xx without the explicit save acknowledgement is uncertain,
+        // not success (e.g. a proxy/login HTML response).
+        if (res.status >= 500 || res.ok) {
           contactRetryPayload = payload;
           setContactFormRetryMode(true);
         }
-        const message = result.message || "Kunde inte spara. Försök igen.";
+        const message = result.message || (res.ok
+          ? "Sparningen kunde inte bekräftas. Försök igen med samma uppgifter."
+          : "Kunde inte spara. Försök igen.");
         showContactSaveError(message);
         showToast(message);
       }
     } catch {
+      if (saveConfirmed) {
+        showToast("Kontakten sparad. Vyn kunde inte uppdateras.");
+        return;
+      }
       contactRetryPayload = payload;
       setContactFormRetryMode(true);
       showContactSaveError(

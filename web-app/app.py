@@ -70,6 +70,7 @@ from sales_coaching import (
     DRILLDOWN_METRICS,
     build_drilldown as build_sales_coaching_drilldown,
     build_pre_contact_snapshot,
+    coaching_portfolio_customer_ids,
     build_sales_coaching_summary,
     canonical_activity_source,
     normalize_contact_type as normalize_coaching_contact_type,
@@ -1737,14 +1738,33 @@ def append_dict_rows(sheet, columns, values, value_input_option="RAW", single_va
         return []
 
     with _worksheet_append_lock:
-        headers = ensure_worksheet_columns(
-            sheet,
-            read_with_retry(
-                lambda: sheet.row_values(1),
-                on_retry=_log_sheet_read_retry(f"append.{sheet.title}.headers"),
-            ),
-            columns,
-        )
+        # A complete, unpadded header from a fresh full read provides both
+        # header order and the physical last occupied row. Restrict this fast
+        # path to contact/calendar writes. Never substitute cached row counts,
+        # and fall back to the original schema-repair path for ambiguous
+        # headers (including padding from orphan cells in later columns).
+        existing_rows = None
+        headers = None
+        if sheet.title in {"sales_activities", PLANNED_ACTIVITIES_SHEET}:
+            with performance_step("contact.append_layout"):
+                candidate_rows = read_with_retry(
+                    sheet.get_all_values,
+                    on_retry=_log_sheet_read_retry(f"append.{sheet.title}.rows"),
+                )
+                record_google_sheet_read(True)
+            if candidate_rows and candidate_rows[0] and candidate_rows[0][-1] not in ("", None):
+                candidate_headers = [str(header).strip() for header in candidate_rows[0]]
+                if all(column in candidate_headers for column in columns):
+                    headers, existing_rows = candidate_headers, candidate_rows
+        if headers is None:
+            headers = ensure_worksheet_columns(
+                sheet,
+                read_with_retry(
+                    lambda: sheet.row_values(1),
+                    on_retry=_log_sheet_read_retry(f"append.{sheet.title}.headers"),
+                ),
+                columns,
+            )
         rendered_rows = [
             build_worksheet_row(
                 headers,
@@ -1753,10 +1773,11 @@ def append_dict_rows(sheet, columns, values, value_input_option="RAW", single_va
             )
             for row in values
         ]
-        existing_rows = read_with_retry(
-            sheet.get_all_values,
-            on_retry=_log_sheet_read_retry(f"append.{sheet.title}.rows"),
-        )
+        if existing_rows is None:
+            existing_rows = read_with_retry(
+                sheet.get_all_values,
+                on_retry=_log_sheet_read_retry(f"append.{sheet.title}.rows"),
+            )
         first_row = max(2, len(existing_rows) + 1)
         last_row = first_row + len(rendered_rows) - 1
 
@@ -7081,11 +7102,10 @@ def build_current_priority_snapshot(
     )
     # All source features and global V3.5 benchmark inputs stay portfolio-wide.
     # Only the final per-store scoring loop is restricted for route validation.
-    scoring_customers = customers if customer_ids is None else [
+    selected_ids = None if customer_ids is None else {str(cid).strip() for cid in customer_ids}
+    scoring_customers = customers if selected_ids is None else [
         customer for customer in customers
-        if str(customer.get("customer_id") or "").strip() in {
-            str(cid).strip() for cid in customer_ids
-        }
+        if str(customer.get("customer_id") or "").strip() in selected_ids
     ]
     priority_customers = build_priority_customers(
         scoring_customers,
@@ -7174,13 +7194,19 @@ def priority_snapshot_presentation(payload, *, read_only):
 
 
 def get_authoritative_priority_snapshot(
-    spreadsheet, *, today, planned_activity_rows=None, as_of=None, live=False, read_only=False, state_only=False, customer_ids=None
+    spreadsheet, *, today, planned_activity_rows=None, as_of=None, live=False, read_only=False, state_only=False, customer_ids=None,
+    coaching_owner=None,
 ):
     """Share bounded live read models; explicit replay times remain exact.
 
     Only audited GET views opt into immutable sharing. Fresh mutation scopes
-    bypass this cache, including its live time identity.
+    bypass this cache, including its live time identity. The private coaching
+    projection returns only pre-contact scores and their timestamp; it never
+    publishes a partial model into the shared cache.
     """
+    coaching_only = coaching_owner is not None
+    if coaching_only and (state_only or customer_ids is not None):
+        raise ValueError("Coaching projection owns its scoring scope")
     global _priority_snapshot_entry
     explicit_as_of = as_of is not None
     live = live or (not explicit_as_of and today == stockholm_today())
@@ -7193,7 +7219,7 @@ def get_authoritative_priority_snapshot(
     today = as_of.date()
     state_events = read_customer_state_events(spreadsheet)
     date_key = today.isoformat() if isinstance(today, date) else str(today)
-    cache_enabled = customer_ids is None and sheet_cache_enabled(spreadsheet) and getattr(_fresh_sheet_scope, "entry", None) is None
+    cache_enabled = not coaching_only and customer_ids is None and sheet_cache_enabled(spreadsheet) and getattr(_fresh_sheet_scope, "entry", None) is None
     dependency_signature = (
         _sheet_read_cache.generation_signature(
             spreadsheet,
@@ -7308,6 +7334,8 @@ def get_authoritative_priority_snapshot(
             state = base_payload["customer_state"] if base_payload is not None else build_customer_state(
                 customers, contact_rows, planned_activity_rows, state_events,
                 as_of=as_of, owner_user_names=owner_names, order_rows=order_rows, order_features=order_features)
+        if coaching_only:
+            customer_ids = coaching_portfolio_customer_ids(customers, coaching_owner)
         scoring_started = time.perf_counter()
         priorities, email_snapshot = ([], {}) if state_only else build_current_priority_snapshot(
             customers=customers,
@@ -7326,6 +7354,14 @@ def get_authoritative_priority_snapshot(
             customer_ids=customer_ids,
         )
         record_performance_step("priority.scoring", scoring_started, len(priorities))
+        if coaching_only:
+            # Fresh, call-local objects. No full response, immutable cache
+            # materialization, time-transition scan, or defensive deep copy is
+            # necessary for a synchronous pre-append analytics projection.
+            return {
+                "priorities": priorities,
+                "snapshot_created_at": as_of.isoformat(timespec="seconds"),
+            }
         payload = {
             "priorities": priorities,
             "_source_version": source_version,
@@ -15866,10 +15902,12 @@ def add_contact(customer_name):
                 "priority_score_version": SCORE_VERSION,
             }
             try:
-                pre_contact_snapshot = get_authoritative_priority_snapshot(
-                    spreadsheet,
-                    today=stockholm_today(),
-                )
+                with performance_step("contact.analytics_snapshot"):
+                    pre_contact_snapshot = get_authoritative_priority_snapshot(
+                        spreadsheet,
+                        today=stockholm_today(),
+                        coaching_owner=owner,
+                    )
                 analytics_enrichment.update(build_pre_contact_snapshot(
                     customer=customer,
                     owner=owner,
@@ -15920,12 +15958,13 @@ def add_contact(customer_name):
                 **freezer_values,
             }
             try:
-                append_dict_row(
-                    sheet,
-                    CONTACT_COLUMNS,
-                    row_data,
-                    single_value_columns=FREEZER_COLUMNS,
-                )
+                with performance_step("contact.append"):
+                    append_dict_row(
+                        sheet,
+                        CONTACT_COLUMNS,
+                        row_data,
+                        single_value_columns=FREEZER_COLUMNS,
+                    )
                 contact_saved = True
             except Exception:
                 app.logger.exception("Could not append sales activity")

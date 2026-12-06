@@ -1,0 +1,65 @@
+name: Isolated contact save A-B benchmark
+on:
+  pull_request:
+    paths:
+      - 'web-app/app.py'
+      - 'web-app/sales_coaching.py'
+      - 'web-app/tests/contact_save_load_benchmark.py'
+      - '.github/workflows/contact-save-benchmark.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: ${{ matrix.case }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [cold-single, warm-single, warm-four, followup-four, cpu-four]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: pip install -r candidate/requirements-test.txt
+        working-directory: ${{ github.workspace }}
+      - name: Benchmark baseline
+        run: python candidate/web-app/tests/contact_save_load_benchmark.py baseline "${{ matrix.case }}" 2 | tee baseline-result.txt
+        shell: bash
+      - name: Benchmark candidate
+        run: python candidate/web-app/tests/contact_save_load_benchmark.py candidate "${{ matrix.case }}" 2 | tee candidate-result.txt
+        shell: bash
+      - name: Compare and verify
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os
+          def load(path):
+              return json.loads(next(l.split("CONTACT_BENCHMARK ", 1)[1] for l in open(path) if l.startswith("CONTACT_BENCHMARK ")))
+          before, after = load("baseline-result.txt"), load("candidate-result.txt")
+          assert before["requests"] == after["requests"]
+          assert before["replay_and_data_integrity"] == after["replay_and_data_integrity"] == "pass"
+          if before["workers"] == 1:
+              assert before["digests"] == after["digests"], "Historical coaching data changed"
+          result = {"case": before["case"], "n_per_revision": before["requests"], "baseline": before, "candidate": after,
+                    "median_improvement_pct": round(100*(1-after["median_ms"]/before["median_ms"]), 1)}
+          print("CONTACT_COMPARISON " + json.dumps(result, sort_keys=True))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("### " + result["case"], file=out)
+              print("| Metric | Baseline | Candidate |", file=out)
+              print("|---|---:|---:|", file=out)
+              for key in ("median_ms", "p95_ms", "max_ms", "median_wave_ms"):
+                  print(f"| {key} | {before[key]} | {after[key]} |", file=out)
+              print(f"Median improvement: {result['median_improvement_pct']}%", file=out)
+          PY
