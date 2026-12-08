@@ -4761,6 +4761,17 @@ def latest_live_reminders_by_customer(message_rows):
     return latest_live_email_proposals_by_customer(message_rows)
 
 
+def email_overdue_followup_allowed(guidance):
+    """A missed follow-up is not itself a contact prohibition."""
+    return (
+        guidance.get("can_start_unscheduled_contact") is True
+        and guidance.get("status_key") == "overdue_followup"
+        and guidance.get("reason_code") in {"overdue_planned_activity", "overdue_explicit_follow_up"}
+        and not guidance.get("review_only")
+        and str(guidance.get("action_scope") or "").startswith(("obligation:", "planned_activity:"))
+    )
+
+
 def email_contact_decision(priority, *, planned_activity_id=""):
     """Use the same final contact authority as cards and calendar actions."""
     priority = priority or {}
@@ -4773,7 +4784,8 @@ def email_contact_decision(priority, *, planned_activity_id=""):
                        and str(guidance.get("planned_activity_id") or "") == str(planned_activity_id))
     else:
         allowed = (guidance.get("can_start_unscheduled_contact", priority.get("can_start_unscheduled_contact")) is True)
-        if str(guidance.get("action_scope") or "").startswith(("obligation:", "planned_activity:")):
+        if (str(guidance.get("action_scope") or "").startswith(("obligation:", "planned_activity:"))
+                and not email_overdue_followup_allowed(guidance)):
             allowed, reason = False, "explicit_followup_takes_precedence"
     return {"allowed": allowed, "reason_code": reason}
 
@@ -4801,7 +4813,10 @@ def build_email_proposal_status(customer, priority, relationship, latest_live_pr
     order_count = int(parse_number_value(priority.get("order_count"), 0) or 0)
     has_prior_order = bool(relationship.get("has_prior_order", order_count > 0))
     action_type = str((priority.get("next_action") or {}).get("action_type", "")).strip()
-    if action_type in {"negative_reactivation", "follow_up", "scheduled_followup"}:
+    guidance = priority.get("list_guidance") or priority.get("customer_guidance") or {}
+    if (action_type in {"negative_reactivation", "follow_up", "scheduled_followup"}
+            and not (action_type == "follow_up" and contact_decision["allowed"]
+                     and email_overdue_followup_allowed(guidance))):
         blockers.append("other_followup_takes_precedence")
 
     reason = ""
