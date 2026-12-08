@@ -2,7 +2,8 @@
 from datetime import timedelta
 from unittest.mock import patch
 
-from test_planning import PlanningApiTestCase, NOW
+from test_planning import FakeWorksheet, PlanningApiTestCase, NOW
+from v3_fixtures import current_rank
 import app as app_module
 
 
@@ -84,6 +85,125 @@ class EmailContactAuthorityTests(PlanningApiTestCase):
                 self.assertEqual(response.get_json()["reason_code"], reason)
                 transport.assert_not_called()
                 self.assertEqual(before, {title: sheet.get_all_values() for title, sheet in self.spreadsheet.sheets.items()})
+
+    def seed_reactivation_order(self):
+        # A long-inactive buyer, as in the two reported production cases.
+        sheet = self.spreadsheet.worksheet("order_rows")
+        order = {"Reference": "old-order", "Order date": "2026-03-15",
+                 "Delivery date": "2026-03-20", "customer_id": CID, "Customer": "Butik A",
+                 "Customer number": "C-1", "buyerEmail": "fixture@example.com",
+                 "SKU": "fixture-sku", "Quantity": "20", "Total": "400"}
+        sheet.append_row([order.get(column, "") for column in app_module.ORDER_COLUMNS])
+        self.spreadsheet.sheets[app_module.SETTINGS_SHEET] = FakeWorksheet(
+            app_module.SETTINGS_SHEET, app_module.SETTINGS_COLUMNS)
+        customer_sheet = self.spreadsheet.worksheet("customers_enriched")
+        customer_sheet.update_cell(2, customer_sheet.values[0].index("email") + 1, "fixture@example.com")
+
+    def assert_overdue_reactivation_send(self):
+        app_module.invalidate_priority_snapshot()
+        priority = self.customer_priority()
+        guidance = priority["list_guidance"]
+        self.assertEqual(guidance["status_key"], "overdue_followup")
+        self.assertTrue(guidance["can_start_unscheduled_contact"])
+        self.assertTrue(app_module.email_contact_decision(priority)["allowed"])
+        status = app_module.build_email_proposal_status(
+            {"customer": "Butik A", "email": "fixture@example.com"}, priority,
+            {"email_type": "reactivation", "has_prior_order": True, "days_since_delivery": 129},
+            {}, set(), NOW.date())
+        self.assertTrue(status["due"], status)
+        self.assertNotIn("other_followup_takes_precedence", status["blockers"])
+        before_plans = self.planning_rows()
+        before_obligations = app_module.customer_state_snapshot(self.spreadsheet)["obligations"][CID]
+        with patch.object(app_module, "EMAIL_SEND_MODE", "live"), \
+             patch.object(app_module, "send_brevo_transactional_email", return_value="fixture-message") as transport:
+            draft_response = self.client.get("/customers/2/email-proposal-draft")
+            self.assertEqual(draft_response.status_code, 200, draft_response.get_json())
+            draft = draft_response.get_json()["draft"]
+            self.assertEqual(draft["email_type"], "reactivation")
+            payload = self.payload(draft_id=draft["draft_id"], email_type=draft["email_type"],
+                                   latest_order_reference=draft["latest_order_reference"])
+            response = self.client.post("/customers/2/email-proposal/send", json=payload)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(response.get_json()["status"], "sent")
+            duplicate = self.client.post("/customers/2/email-proposal/send", json=payload)
+            self.assertEqual(duplicate.status_code, 409, duplicate.get_json())
+            self.assertEqual(duplicate.get_json()["error"], "duplicate_send")
+            transport.assert_called_once()
+        self.assertEqual(self.planning_rows(), before_plans)
+        after_obligations = app_module.customer_state_snapshot(self.spreadsheet)["obligations"][CID]
+        self.assertEqual(after_obligations, before_obligations)
+        self.assertEqual(self.contact_rows()[-1]["result_class"], "system_email")
+        self.assertFalse(self.contact_rows()[-1].get("planned_activity_id"))
+
+    def test_overdue_legacy_followup_allows_real_reactivation_proposal(self):
+        self.seed_reactivation_order()
+        self.append_contact_row(customer_id=CID, contact_id="old-followup", result="Positiv",
+                                date_time="2026-03-01 09:00", follow_up_date="2026-04-01")
+        self.assert_overdue_reactivation_send()
+
+    def test_overdue_calendar_followup_allows_real_reactivation_proposal_without_completion(self):
+        self.seed_reactivation_order()
+        self.append_planning_row(planned_activity_id="missed-phone", contact_type="phone",
+                                 scheduled_at="2026-04-01T09:00:00+02:00",
+                                 created_at="2026-03-01T09:00:00+01:00")
+        self.assert_overdue_reactivation_send()
+
+    def test_overdue_exception_requires_explicit_current_permission_and_reason(self):
+        baseline = {"status_key": "overdue_followup", "reason_code": "overdue_planned_activity",
+                    "action_scope": "obligation:fixture", "can_start_unscheduled_contact": True}
+        for overrides, allowed in (
+            ({}, True),
+            ({"reason_code": "overdue_explicit_follow_up"}, True),
+            ({"action_scope": "planned_activity:fixture"}, True),
+            ({"can_start_unscheduled_contact": False}, False),
+            ({"can_start_unscheduled_contact": None}, False),
+            ({"can_start_unscheduled_contact": "true"}, False),
+            ({"review_only": True}, False),
+            ({"status_key": "act_now", "reason_code": "follow_up_due_today"}, False),
+            ({"status_key": "planned", "reason_code": "future_planned_activity"}, False),
+            ({"status_key": "wait", "reason_code": "future_follow_up_date"}, False),
+            ({"reason_code": "negative_contact_cooldown"}, False),
+            ({"reason_code": "do_not_contact"}, False),
+            ({"reason_code": "unanswered_retry_wait"}, False),
+            ({"reason_code": "future_delivery"}, False),
+            ({"reason_code": "reported_order_sync_wait"}, False),
+            ({"reason_code": "recent_order_pending_confirmation"}, False),
+            ({"reason_code": "invalid_customer_identity"}, False),
+        ):
+            with self.subTest(overrides=overrides):
+                priority = current_rank({"priority_score": 50, "order_count": 1,
+                    "list_guidance": {**baseline, **overrides},
+                    "next_action": {"action_type": "follow_up"}})
+                self.assertIs(app_module.email_contact_decision(priority)["allowed"], allowed)
+                status = app_module.build_email_proposal_status(
+                    {"customer": "Butik A", "email": "fixture@example.com"}, priority,
+                    {"email_type": "reactivation", "has_prior_order": True, "days_since_delivery": 129},
+                    {}, set(), NOW.date())
+                self.assertIs(status["due"], allowed)
+                # The exception must never bypass version/ranking validation.
+                self.assertFalse(app_module.email_contact_decision(
+                    {**priority, "score_version": "legacy"})["allowed"])
+
+    def test_overdue_followup_does_not_override_real_contact_waits(self):
+        # Actual authority + POST with a past-due follow-up and a fresh block.
+        for result, expected in (("Negativ", "negative_contact_cooldown"),
+                                 ("Ej anträffbar", "unanswered_retry_wait"),
+                                 ("Order lagd!", "reported_order_sync_wait")):
+            with self.subTest(result=result):
+                sheet = self.spreadsheet.worksheet("sales_activities")
+                sheet.values = [sheet.values[0]]
+                self.append_contact_row(customer_id=CID, contact_id="recent-attempt", result=result,
+                                        date_time="2026-07-26 09:00", follow_up_date="2026-07-26")
+                app_module.invalidate_priority_snapshot()
+                priority = self.customer_priority()
+                self.assertEqual(priority["list_guidance"]["reason_code"], expected)
+                self.assertFalse(app_module.email_contact_decision(priority)["allowed"])
+                before = {title: tab.get_all_values() for title, tab in self.spreadsheet.sheets.items()}
+                with patch.object(app_module, "send_brevo_transactional_email") as transport:
+                    response = self.client.post("/customers/2/email-proposal/send", json=self.payload())
+                    self.assertEqual(response.status_code, 409, response.get_json())
+                    transport.assert_not_called()
+                self.assertEqual(before, {title: tab.get_all_values() for title, tab in self.spreadsheet.sheets.items()})
 
     def test_booked_email_requires_exact_scope_and_revisions(self):
         payload = self.seed_email_plan()
