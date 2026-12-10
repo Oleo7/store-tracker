@@ -6,10 +6,12 @@ credentials, customer data or tokens are logged by this module.
 from contextlib import contextmanager
 from functools import wraps
 import hashlib
+import logging
 import os
 import secrets
 import threading
 import time
+from urllib.parse import urlsplit
 
 
 class CoordinationError(RuntimeError):
@@ -188,12 +190,130 @@ def coordinated_write(function):
     return wrapped
 
 
-def guard_client(client):
+
+# A rolling window uses the Redis server clock and one atomic operation. Keep
+# the budget separate from the per-spreadsheet writer lease: quotas are shared
+# across spreadsheets and processes, even when their writer locks differ.
+_SHEETS_WINDOW = """
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 60000)
+local count = redis.call('ZCARD', KEYS[1])
+local cap = tonumber(ARGV[1])
+local retry = 0
+if count >= cap then
+    local oldest = redis.call('ZRANGE', KEYS[1], count - cap, count - cap, 'WITHSCORES')
+    retry = math.max(1, math.ceil((tonumber(oldest[2]) + 60000 - now) / 1000))
+end
+if retry == 0 or ARGV[3] == 'observe' then
+    redis.call('ZADD', KEYS[1], now, ARGV[2])
+    redis.call('PEXPIRE', KEYS[1], 61000)
+end
+return {retry, count}
+"""
+_rate_log = logging.getLogger(__name__)
+
+
+class SheetsRateLimitExceeded(CoordinationError):
+    """No additional API request was admitted. Earlier writes may have landed."""
+
+    def __init__(self, retry_after=5):
+        self.retry_after = max(1, int(retry_after))
+        super().__init__('Google Sheets är tillfälligt belastat. Kontrollera status och försök igen med samma request-ID.')
+
+
+def sheets_request_kind(method, endpoint):
+    """Count Sheets API operations, not Drive or other Google API traffic."""
+    if not isinstance(endpoint, str):
+        return None
+    url = urlsplit(endpoint)
+    if url.hostname != 'sheets.googleapis.com':
+        return None
+    if method.lower() in {'get', 'head', 'options'} or (
+        method.lower() == 'post' and url.path.endswith((':batchGetByDataFilter', ':getByDataFilter'))
+    ):
+        return 'read'
+    return 'write'
+
+
+def _rate_mode(env):
+    return env.get('CRM_SHEETS_RATE_LIMIT_MODE', 'off').strip().lower()
+
+
+def _rate_settings(kind, env):
+    url = (env.get('CRM_SHEETS_RATE_LIMIT_URL') or lock_url(env)).strip()
+    namespace = env.get('CRM_SHEETS_RATE_LIMIT_NAMESPACE', '').strip()
+    limit = int(env.get(f'CRM_SHEETS_RATE_LIMIT_{kind.upper()}S_PER_MINUTE', '50'))
+    reserve = int(env.get('CRM_SHEETS_RATE_LIMIT_INTERACTIVE_RESERVE', '15'))
+    if not url or not namespace or not 1 <= limit or not 0 <= reserve < limit:
+        raise ValueError('Shared Sheets limiter configuration invalid')
+    key = 'polarbar:sheets-rate:v1:' + hashlib.sha256(namespace.encode()).hexdigest() + ':' + kind
+    return url, key, limit, reserve
+
+
+def admit_sheets_request(kind, *, background=False, environment=None):
+    """Reserve one actual API call; never sleep or retry inside the web worker.
+
+    All enabled processes must use the same Redis and namespace, with matching
+    limits, for all credentials that share the Google quota. The reserve protects
+    interactive traffic from scheduled jobs, not one interactive seller from
+    another. Rejected calls do not consume a token. Observe mode records all calls
+    but does not prevent them, allowing a safe staged rollout.
+    """
+    env = os.environ if environment is None else environment
+    mode = _rate_mode(env)
+    if mode == 'off':
+        return
+    if mode not in {'observe', 'enforce'}:
+        _rate_log.error('Sheets rate limiter has an invalid mode')
+        raise SheetsRateLimitExceeded()
+    try:
+        url, key, limit, reserve = _rate_settings(kind, env)
+        cap = limit - reserve if background else limit
+        retry, count = redis_client(url).eval(
+            _SHEETS_WINDOW, 1, key, cap, secrets.token_hex(16), mode
+        )
+        retry, count = int(retry), int(count)
+    except Exception:
+        # Never log connection strings, credentials, or raw Redis errors.
+        _rate_log.warning('Sheets rate limiter unavailable (mode=%s)', mode)
+        if mode == 'enforce':
+            raise SheetsRateLimitExceeded() from None
+        return
+    if retry:
+        _rate_log.warning(
+            'Sheets rate budget reached: mode=%s kind=%s lane=%s count=%d cap=%d retry_after=%d',
+            mode, kind, 'background' if background else 'interactive', count, cap, retry,
+        )
+        if mode == 'enforce':
+            raise SheetsRateLimitExceeded(retry)
+
+
+def rate_limit_client(client, *, background=False):
+    """Apply the shared limiter once to gspread's actual HTTP transport."""
+    http = client.http_client
+    if getattr(http, '_crm_sheets_rate_limited', False) is True:
+        return client
+    original = http.request
+
+    def limited(method, endpoint, *args, **kwargs):
+        kind = sheets_request_kind(method, endpoint)
+        if kind is not None:
+            admit_sheets_request(kind, background=background)
+        return original(method, endpoint, *args, **kwargs)
+
+    http.request = limited
+    http._crm_sheets_rate_limited = True
+    return client
+
+
+def guard_client(client, *, background=False):
     """Bound transport and check ownership at every actual Sheets mutation.
 
     A timeout can mean 'committed, response lost'. Callers must read back by
     stable ID; the guard never retries a mutation automatically.
     """
+    rate_limit_client(client, background=background)
     http = client.http_client
     http.set_timeout((5, 30))
     original = http.request

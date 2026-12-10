@@ -43,7 +43,8 @@ import uuid
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from crm_write_coordination import (crm_write_lock, coordinated_write, guard_client,
-                                    lock_url, lock_key, assert_write_owned, CoordinationError)
+                                    lock_url, lock_key, assert_write_owned, CoordinationError,
+                                    SheetsRateLimitExceeded)
 from zoneinfo import ZoneInfo
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.sax.saxutils import escape as xml_escape
@@ -358,6 +359,19 @@ def resolve_flask_secret_key(environ=None):
 
 
 app = Flask(__name__)
+
+
+@app.errorhandler(SheetsRateLimitExceeded)
+def handle_sheets_rate_limit(error):
+    # The limiter never confirms or retries a write. The operation may have
+    # partially completed before a later request was rejected.
+    response = jsonify(ok=False, error="sheets_rate_limited", code="sheets_rate_limited",
+                       message=str(error), retry_after_seconds=error.retry_after)
+    response.status_code = 503
+    response.headers["Retry-After"] = str(error.retry_after)
+    return response
+
+
 validate_pilot_startup()
 app.config.update(
     SECRET_KEY=resolve_flask_secret_key(),

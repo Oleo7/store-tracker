@@ -458,7 +458,7 @@ def order_updated_at(order: dict[str, Any]) -> datetime:
 
 def open_spreadsheet(config: SyncConfig):
     credentials = Credentials.from_service_account_info(config.google_credentials, scopes=SCOPES)
-    return guard_client(gspread.authorize(credentials)).open_by_key(config.sheet_key)
+    return guard_client(gspread.authorize(credentials), background=True).open_by_key(config.sheet_key)
 
 
 def get_or_create_worksheet(spreadsheet, title: str, rows: int, cols: int):

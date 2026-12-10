@@ -101,7 +101,7 @@ from crm_geocoding import apply_geocoding_results
 def main():
     creds_dict = json.loads(os.environ["GOOGLE_CREDENTIALS"])
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
-    client = guard_client(gspread.authorize(creds))
+    client = guard_client(gspread.authorize(creds), background=True)
     spreadsheet = client.open_by_key(SHEET_KEY)
     sheet = spreadsheet.worksheet("customers_enriched")
     values = sheet.get_all_values()
